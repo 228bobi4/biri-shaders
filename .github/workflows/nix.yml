@@ -48,7 +48,7 @@ jobs:
           fi
 
       - name: Free disk space
-        uses: jlumbroso/free-disk-space@v1.3.1
+        uses: jlumbroso/free-disk-space@v2.0.0
         with:
           dotnet: false
           large-packages: false
