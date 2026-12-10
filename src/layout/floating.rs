@@ -12,6 +12,7 @@ use super::axis::{AxisDirection, AxisEdge, AxisMap};
 use super::closing_window::{ClosingWindow, ClosingWindowRenderElement};
 use super::scrolling::ColumnWidth;
 use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
+use super::titlebar::TITLEBAR_HEIGHT;
 use super::workspace::{InteractiveResize, ResolvedSize};
 use super::{
     ConfigureIntent, HitType, InteractiveResizeData, LayoutElement, Options, RemovedTile, SizeFrac,
@@ -230,10 +231,19 @@ impl<W: LayoutElement> FloatingSpace<W> {
         scale: f64,
         options: Rc<Options>,
     ) {
+        // When only the working area changes, like when a bar comes or goes, the windows glide
+        // to their new places.
+        let animate =
+            self.working_area != working_area && self.view_size == view_size && self.scale == scale;
+
         for (tile, data) in zip(&mut self.tiles, &mut self.data) {
+            let old_pos = data.logical_pos;
             tile.update_config(view_size, scale, options.clone());
             data.update(tile);
             data.update_config(working_area);
+            if animate && data.logical_pos != old_pos {
+                tile.animate_move_from(old_pos - data.logical_pos);
+            }
         }
 
         self.view_size = view_size;
@@ -394,7 +404,16 @@ impl<W: LayoutElement> FloatingSpace<W> {
             .border
             .clone()
             .merged_with(&rules.border);
-        compute_toplevel_bounds(border_config, self.working_area.size)
+        compute_toplevel_bounds(border_config, self.bounds_area())
+    }
+
+    /// Area for the windows, without their title bars.
+    fn bounds_area(&self) -> Size<f64, Logical> {
+        let mut size = self.working_area.size;
+        if self.options.layout.floating_titlebars {
+            size.h = f64::max(1., size.h - TITLEBAR_HEIGHT);
+        }
+        size
     }
 
     /// Returns the geometry of the active window relative to and clamped to the working area.
@@ -431,6 +450,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.tiles.iter().position(|tile| tile.window().id() == id)
     }
 
+    #[cfg(test)]
     fn contains(&self, id: &W::Id) -> bool {
         self.idx_of(id).is_some()
     }
@@ -464,6 +484,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
     }
 
     fn add_tile_at(&mut self, mut idx: usize, mut tile: Tile<W>, activate: bool) {
+        tile.is_floating = true;
         tile.update_config(self.view_size, self.scale, self.options.clone());
 
         // Restore the previous floating window size, and in case the tile is fullscreen,
@@ -479,6 +500,13 @@ impl<W: LayoutElement> FloatingSpace<W> {
             // fullscreen until now), fall back to (0, 0).
             floating_size.unwrap_or_else(|| win.expected_size().unwrap_or_default())
         };
+
+        // A window coming from tiling keeps the height of its tile, with the title bar.
+        let titlebar = tile.titlebar_height();
+        if floating_size.is_none() && titlebar > 0. && size.h > 0 {
+            size.h = i32::max(1, size.h - titlebar as i32);
+        }
+        let win = tile.window_mut();
 
         // Apply min/max size window rules. If requesting a concrete size, apply completely; if
         // requesting (0, 0), apply only when min/max results in a fixed size.
@@ -593,12 +621,21 @@ impl<W: LayoutElement> FloatingSpace<W> {
     fn remove_tile_by_idx(&mut self, idx: usize) -> RemovedTile<W> {
         let mut tile = self.tiles.remove(idx);
         let data = self.data.remove(idx);
+        tile.is_floating = false;
+        tile.floating_restore = None;
+        tile.clear_minimized();
 
         if self.tiles.is_empty() {
             self.active_window_id = None;
         } else if Some(tile.window().id()) == self.active_window_id.as_ref() {
-            // The active tile was removed, make the topmost tile active.
-            self.active_window_id = Some(self.tiles[0].window().id().clone());
+            // The active tile was removed, make the topmost tile active, preferring the ones that
+            // aren't minimized.
+            let next = self
+                .tiles
+                .iter()
+                .find(|tile| !tile.is_minimized())
+                .unwrap_or(&self.tiles[0]);
+            self.active_window_id = Some(next.window().id().clone());
         }
 
         // Stop interactive resize.
@@ -640,16 +677,22 @@ impl<W: LayoutElement> FloatingSpace<W> {
             return;
         };
 
+        // A minimized window is already out of sight.
+        if tile.is_minimized() {
+            return;
+        }
+
         let tile_size = tile.tile_size();
 
         self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
     }
 
     pub fn activate_window_without_raising(&mut self, id: &W::Id) -> bool {
-        if !self.contains(id) {
+        let Some(idx) = self.idx_of(id) else {
             return false;
-        }
+        };
 
+        self.restore_if_minimized(idx);
         self.active_window_id = Some(id.clone());
         true
     }
@@ -659,11 +702,61 @@ impl<W: LayoutElement> FloatingSpace<W> {
             return false;
         };
 
+        self.restore_if_minimized(idx);
         self.raise_window(idx, 0);
         self.active_window_id = Some(id.clone());
         self.bring_up_descendants_of(0);
 
         true
+    }
+
+    /// Where minimized windows go, the dock in the middle of the bottom edge, relative to the
+    /// center of the tile.
+    fn minimize_target(&self, idx: usize) -> Point<f64, Logical> {
+        let data = &self.data[idx];
+        let center = data.logical_pos + data.size.downscale(2.).to_point();
+        Point::from((self.view_size.w / 2., self.view_size.h)) - center
+    }
+
+    fn restore_if_minimized(&mut self, idx: usize) {
+        if self.tiles[idx].is_minimized() {
+            let target = self.minimize_target(idx);
+            self.tiles[idx].set_minimized(false, target);
+        }
+    }
+
+    /// Minimizes a window, and gives the focus to the topmost window still in sight.
+    pub fn minimize_window(&mut self, id: &W::Id) -> bool {
+        let Some(idx) = self.idx_of(id) else {
+            return false;
+        };
+        if self.tiles[idx].is_minimized() {
+            return false;
+        }
+
+        if self
+            .interactive_resize
+            .as_ref()
+            .is_some_and(|resize| &resize.window == id)
+        {
+            self.interactive_resize = None;
+        }
+
+        let target = self.minimize_target(idx);
+        self.tiles[idx].set_minimized(true, target);
+
+        if self.active_window_id.as_ref() == Some(id) {
+            if let Some(tile) = self.tiles.iter().find(|tile| !tile.is_minimized()) {
+                self.active_window_id = Some(tile.window().id().clone());
+            }
+        }
+
+        true
+    }
+
+    /// Whether any window isn't minimized.
+    pub fn has_visible_windows(&self) -> bool {
+        self.tiles.iter().any(|tile| !tile.is_minimized())
     }
 
     fn raise_window(&mut self, from_idx: usize, to_idx: usize) {
@@ -930,7 +1023,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
         let center = self.data[active_idx].center();
 
         let result = zip(&self.tiles, &self.data)
-            .filter(|(tile, _)| tile.window().id() != active_id)
+            .filter(|(tile, _)| tile.window().id() != active_id && !tile.is_minimized())
             .map(|(tile, data)| (tile, distance(center, data.center())))
             .filter(|(_, dist)| *dist > 0.)
             .min_by(|(_, dist_a), (_, dist_b)| f64::total_cmp(dist_a, dist_b));
@@ -962,6 +1055,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
     pub fn focus_leftmost(&mut self) {
         let result = self
             .tiles_with_offsets()
+            .filter(|(tile, _)| !tile.is_minimized())
             .min_by(|(_, pos_a), (_, pos_b)| f64::total_cmp(&pos_a.x, &pos_b.x));
         if let Some((tile, _)) = result {
             let id = tile.window().id().clone();
@@ -972,6 +1066,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
     pub fn focus_rightmost(&mut self) {
         let result = self
             .tiles_with_offsets()
+            .filter(|(tile, _)| !tile.is_minimized())
             .max_by(|(_, pos_a), (_, pos_b)| f64::total_cmp(&pos_a.x, &pos_b.x));
         if let Some((tile, _)) = result {
             let id = tile.window().id().clone();
@@ -982,6 +1077,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
     pub fn focus_topmost(&mut self) {
         let result = self
             .tiles_with_offsets()
+            .filter(|(tile, _)| !tile.is_minimized())
             .min_by(|(_, pos_a), (_, pos_b)| f64::total_cmp(&pos_a.y, &pos_b.y));
         if let Some((tile, _)) = result {
             let id = tile.window().id().clone();
@@ -992,6 +1088,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
     pub fn focus_bottommost(&mut self) {
         let result = self
             .tiles_with_offsets()
+            .filter(|(tile, _)| !tile.is_minimized())
             .max_by(|(_, pos_a), (_, pos_b)| f64::total_cmp(&pos_a.y, &pos_b.y));
         if let Some((tile, _)) = result {
             let id = tile.window().id().clone();
@@ -1141,6 +1238,42 @@ impl<W: LayoutElement> FloatingSpace<W> {
         }
 
         self.move_to(idx, pos, animate);
+    }
+
+    /// Makes the window fill the working area, or puts it back where it was, like the maximize
+    /// button of the title bar.
+    pub fn toggle_window_fill(&mut self, id: &W::Id) {
+        let Some(idx) = self.idx_of(id) else {
+            return;
+        };
+
+        let tile = &mut self.tiles[idx];
+        let (pos, win_size) = if let Some(restore) = tile.floating_restore.take() {
+            restore
+        } else {
+            let win = tile.window();
+            let current = win.expected_size().unwrap_or_else(|| win.size());
+            tile.floating_restore = Some((self.data[idx].logical_pos, current));
+
+            let area = self.working_area;
+            let size = Size::from((
+                tile.window_width_for_tile_width(area.size.w),
+                tile.window_height_for_tile_height(area.size.h),
+            ));
+            (area.loc, size.to_i32_floor())
+        };
+
+        let win = tile.window_mut();
+        let min_size = win.min_size();
+        let max_size = win.max_size();
+        let win_size = Size::from((
+            ensure_min_max_size(win_size.w, min_size.w, max_size.w),
+            ensure_min_max_size(win_size.h, min_size.h, max_size.h),
+        ));
+        win.request_size_once(win_size, true);
+
+        self.move_and_animate(idx, pos);
+        self.interactive_resize_end(None);
     }
 
     pub fn center_window(&mut self, id: Option<&W::Id>) {
@@ -1325,19 +1458,22 @@ impl<W: LayoutElement> FloatingSpace<W> {
         focus_ring: bool,
     ) {
         let active = self.active_window_id.clone();
+        let bounds_area = self.bounds_area();
         for tile in &mut self.tiles {
             let selected = focus_ring && Some(tile.window().id()) == active.as_ref();
             tile.update_focus(
                 selected,
                 is_active && Some(tile.window().id()) == active.as_ref(),
             );
+            let minimized = tile.is_minimized();
             let win = tile.window_mut();
 
             win.set_active_in_column(true);
             win.set_floating(true);
             win.set_sticky(is_sticky);
+            win.set_minimized(minimized);
 
-            let mut is_active = is_active && Some(win.id()) == active.as_ref();
+            let mut is_active = is_active && Some(win.id()) == active.as_ref() && !minimized;
             if self.options.deactivate_unfocused_windows {
                 is_active &= is_focused;
             }
@@ -1356,7 +1492,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
                 .border
                 .clone()
                 .merged_with(&win.rules().border);
-            let bounds = compute_toplevel_bounds(border_config, self.working_area.size);
+            let bounds = compute_toplevel_bounds(border_config, bounds_area);
             win.set_bounds(bounds);
 
             // If transactions are disabled, also disable combined throttling, for more

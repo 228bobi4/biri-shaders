@@ -7,7 +7,9 @@ use crate::appearance::{
 };
 use crate::global_shader::GlobalShaderPassPart;
 use crate::layout::DefaultPresetSize;
+use crate::shader_pipeline::ShaderPipeline;
 use crate::utils::{MergeWith, RegexEq};
+use crate::window_shader::WindowShader;
 use crate::FloatOrInt;
 
 #[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
@@ -113,9 +115,13 @@ pub struct WindowRule {
     #[knuffel(child, default)]
     pub background_effect: BackgroundEffectRule,
     #[knuffel(child)]
-    pub shader: Option<ShaderRule>,
+    pub scoped_shader: Option<ShaderRule>,
     #[knuffel(child, default)]
     pub popups: PopupsRule,
+    #[knuffel(child)]
+    pub shader: Option<WindowShader>,
+    #[knuffel(child)]
+    pub shader_pipeline: Option<ShaderPipeline>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,7 +268,7 @@ mod tests {
             r##"
             window-rule {
                 match app-id="Alacritty"
-                shader {
+                scoped-shader {
                     source "vec4 global_color(vec3 c){ return tex2D_screen(c.xy).bgra; }"
                 }
             }
@@ -273,10 +279,10 @@ mod tests {
         )
         .unwrap();
         let r0 = &config.window_rules[0];
-        assert!(r0.shader.is_some());
-        let chain = r0.shader.as_ref().unwrap().pass_sources(|_| None);
+        assert!(r0.scoped_shader.is_some());
+        let chain = r0.scoped_shader.as_ref().unwrap().pass_sources(|_| None);
         assert_eq!(chain.len(), 1);
         assert!(chain[0].0.contains("bgra"));
-        assert!(config.window_rules[1].shader.is_none());
+        assert!(config.window_rules[1].scoped_shader.is_none());
     }
 }

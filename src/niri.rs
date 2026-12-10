@@ -159,7 +159,6 @@ use crate::layout::workspace::{Workspace, WorkspaceId};
 use crate::layout::{
     HitType, Layout, LayoutElement as _, LayoutElementRenderElement, MonitorRenderElement,
 };
-use crate::niri_render_elements;
 use crate::protocols::ext_workspace::{self, ExtWorkspaceManagerState};
 use crate::protocols::foreign_toplevel::{self, ForeignToplevelManagerState};
 use crate::protocols::gamma_control::GammaControlManagerState;
@@ -181,7 +180,7 @@ use crate::render_helpers::texture::TextureBuffer;
 use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::{
     encompassing_geo, render_to_encompassing_texture, render_to_shm, render_to_texture,
-    render_to_vec, shaders, CaptureBuffer, RenderCtx, RenderTarget,
+    render_to_vec, shader_pipeline, shaders, CaptureBuffer, RenderCtx, RenderTarget,
 };
 #[cfg(feature = "xdp-gnome-screencast")]
 use crate::screencasting::Screencasting;
@@ -199,10 +198,11 @@ use crate::utils::xwayland::satellite::Satellite;
 use crate::utils::{
     center, center_f64, expand_home, get_monotonic_time, ipc_transform_to_smithay, is_mapped,
     logical_output, make_screenshot_path, output_matches_name, output_size, panel_orientation,
-    send_scale_transform, winit_scale, write_png_rgba8, xwayland,
+    send_scale_transform, winit_scale, write_png_rgba8, xwayland, ResizeEdge,
 };
 use crate::window::mapped::{MappedId, WindowCastRenderElements};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped, WindowRef};
+use crate::{niri_render_elements, window_shader};
 
 const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
 
@@ -225,6 +225,9 @@ pub struct SavedKeyboardState {
     pub caps_lock: Option<bool>,
     pub num_lock: Option<bool>,
 }
+
+/// How often to check whether the shader files set at runtime changed.
+const WINDOW_SHADER_RELOAD_INTERVAL: Duration = Duration::from_millis(500);
 
 pub struct Niri {
     pub config: Rc<RefCell<Config>>,
@@ -928,6 +931,8 @@ pub struct PointContents {
     pub hot_corner: bool,
     // Point is over the overview.
     pub overview: bool,
+    // Point is over the edge of a floating window, which the left button resizes.
+    pub resize_edge: Option<(Window, ResizeEdge)>,
 }
 
 #[derive(Debug, Default)]
@@ -1436,7 +1441,9 @@ impl State {
             under = PointContents::default();
         }
 
+        let was_on_edge = self.niri.pointer_contents.resize_edge.is_some();
         self.niri.pointer_contents.clone_from(&under);
+        self.niri.update_window_shader_pointer(location);
 
         let pointer = &self.niri.seat.get_pointer().unwrap();
         pointer.motion(
@@ -1449,6 +1456,7 @@ impl State {
             },
         );
         pointer.frame(self);
+        self.niri.update_floating_edge_cursor(was_on_edge);
 
         self.niri.maybe_activate_pointer_constraint();
 
@@ -1689,17 +1697,21 @@ impl State {
             }
         }
 
+        let was_on_edge = self.niri.pointer_contents.resize_edge.is_some();
         self.niri.pointer_contents.clone_from(&under);
+        self.niri.update_window_shader_pointer(location);
 
         pointer.motion(
             self,
-            under.surface,
+            under.surface.clone(),
             &MotionEvent {
                 location,
                 serial: SERIAL_COUNTER.next_serial(),
                 time: InputTime::now(),
             },
         );
+
+        self.niri.update_floating_edge_cursor(was_on_edge);
 
         self.niri.maybe_activate_pointer_constraint();
 
@@ -3336,6 +3348,18 @@ impl Niri {
             )
             .unwrap();
 
+        // Shader files from the config are watched along with it, these are the ones set at
+        // runtime.
+        event_loop
+            .insert_source(
+                Timer::from_duration(WINDOW_SHADER_RELOAD_INTERVAL),
+                |_, _, state| {
+                    window_shader::reload_override_files(state);
+                    TimeoutAction::ToDuration(WINDOW_SHADER_RELOAD_INTERVAL)
+                },
+            )
+            .unwrap();
+
         let socket_name = create_wayland_socket.then(|| {
             let socket_source = ListeningSocketSource::new_auto().unwrap();
             let socket_name = socket_source.socket_name().to_os_string();
@@ -4482,6 +4506,16 @@ impl Niri {
 
             under = under.or_else(interactive_moved_window_under);
 
+            // The edges of floating windows stick out of them a little, over what's below.
+            if under.is_none() && !is_overview_open {
+                if let Some((mapped, edges)) =
+                    self.layout.floating_edge_under(output, pos_within_output)
+                {
+                    rv.resize_edge = Some((mapped.window.clone(), edges));
+                    return rv;
+                }
+            }
+
             if !is_overview_open {
                 under = under
                     .or_else(|| layer_popup_under(Layer::Bottom))
@@ -4717,6 +4751,65 @@ impl Niri {
 
         let state = self.output_state.get(output)?;
         state.lock_surface.as_ref().map(|s| s.wl_surface()).cloned()
+    }
+
+    /// Shows the resize cursor over the edges of floating windows, outside of any surface, where
+    /// nothing else sets the cursor, and puts the default one back once the pointer leaves them.
+    pub fn update_floating_edge_cursor(&mut self, was_on_edge: bool) {
+        if self.seat.get_pointer().unwrap().is_grabbed() {
+            return;
+        }
+
+        if let Some((_, edges)) = &self.pointer_contents.resize_edge {
+            self.cursor_manager
+                .set_cursor_image(CursorImageStatus::Named(edges.cursor_icon()));
+            self.queue_redraw_all();
+        } else if was_on_edge && self.pointer_contents.surface.is_none() {
+            self.cursor_manager
+                .set_cursor_image(CursorImageStatus::default_named());
+            self.queue_redraw_all();
+        }
+    }
+
+    /// Tells the window under the pointer where the pointer is, for window shaders.
+    pub fn update_window_shader_pointer(&mut self, location: Point<f64, Logical>) {
+        let hovered = match &self.pointer_contents.window {
+            Some((window, HitType::Input { win_pos })) => Some((window.clone(), *win_pos)),
+            _ => None,
+        };
+
+        // The part of a title bar under the pointer, for the hover highlight.
+        let titlebar = self
+            .output_under(location)
+            .and_then(|(output, pos)| self.layout.titlebar_under(output, pos))
+            .map(|(mapped, part)| (mapped.window.clone(), part));
+
+        let mut redraw = false;
+        for (_, mapped) in self.layout.windows() {
+            let part = match &titlebar {
+                Some((window, part)) if *window == mapped.window => Some(*part),
+                _ => None,
+            };
+            redraw |= mapped.set_titlebar_hover(part);
+
+            let pos = match &hovered {
+                Some((window, win_pos)) if *window == mapped.window => {
+                    // win_pos is where the buffer is, which is offset from the geometry.
+                    Some(location - *win_pos + mapped.buf_loc().to_f64())
+                }
+                _ => None,
+            };
+
+            if mapped.pointer_position() != pos {
+                mapped.set_pointer_position(pos);
+                redraw |= mapped.follows_pointer();
+            }
+        }
+
+        if redraw {
+            // FIXME: granular
+            self.queue_redraw_all();
+        }
     }
 
     /// Schedules an immediate redraw on all outputs if one is not already scheduled.
@@ -5241,6 +5334,38 @@ impl Niri {
                 }
 
                 let layer_map = layer_map_for_output(out);
+
+                // What layer shader pipelines know about the output: its windows and the pointer.
+                let mut pipeline_inputs = None;
+                if layer_map.layers().any(|surface| {
+                    self.mapped_layer_surfaces
+                        .get(surface)
+                        .is_some_and(|mapped| mapped.rules().shader_pipeline.is_some())
+                }) {
+                    let mut inputs = shader_pipeline::Inputs::default();
+                    if let Some(output_geo) = self.global_space.output_geometry(out) {
+                        inputs.output_size = output_geo.size.to_f64();
+                        let pointer = self.seat.get_pointer().unwrap().current_location();
+                        let pointer = pointer - output_geo.loc.to_f64();
+                        if Rectangle::from_size(inputs.output_size).contains(pointer) {
+                            inputs.pointer = Some(pointer);
+                        }
+                    }
+                    if let Some(mon) = self.layout.monitor_for_output(out) {
+                        for (ws, ws_geo) in mon.workspaces_with_render_geo() {
+                            for (tile, pos, visible) in ws.tiles_with_render_positions() {
+                                if !visible {
+                                    continue;
+                                }
+                                let rect =
+                                    Rectangle::new(ws_geo.loc + pos, tile.animated_tile_size());
+                                inputs.windows.push((tile.window().id().get(), rect));
+                            }
+                        }
+                    }
+                    pipeline_inputs = Some(inputs);
+                }
+
                 for surface in layer_map.layers() {
                     let Some(mapped) = self.mapped_layer_surfaces.get_mut(surface) else {
                         continue;
@@ -5250,6 +5375,9 @@ impl Niri {
                     };
 
                     mapped.update_render_elements(geo.size.to_f64());
+                    if let Some(inputs) = &pipeline_inputs {
+                        mapped.update_pipeline(inputs);
+                    }
                 }
             }
         }
@@ -9535,7 +9663,7 @@ pub(crate) fn scoped_shader_chains(config: &niri_config::Config) -> Vec<Vec<(Str
         .map(|r| r.pass_sources(read_scoped_shader_path))
         .collect();
     for rule in &config.window_rules {
-        if let Some(shader) = &rule.shader {
+        if let Some(shader) = &rule.scoped_shader {
             let chain = shader.pass_sources(read_scoped_shader_path);
             if !chain.is_empty() {
                 chains.push(chain);

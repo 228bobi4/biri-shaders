@@ -75,6 +75,7 @@ use crate::utils::{
     round_logical_in_physical_max1, ResizeEdge,
 };
 use crate::window::ResolvedWindowRules;
+use crate::window_shader::ResolvedShader;
 
 pub mod axis;
 pub mod carousel;
@@ -88,6 +89,7 @@ pub mod scrolling;
 pub mod shadow;
 pub mod tab_indicator;
 pub mod tile;
+pub mod titlebar;
 pub mod workspace;
 
 #[cfg(test)]
@@ -244,6 +246,8 @@ pub trait LayoutElement {
     fn set_active_in_column(&mut self, active: bool);
     fn set_floating(&mut self, floating: bool);
     fn set_sticky(&mut self, sticky: bool);
+    /// Tells the window whether it is minimized, for IPC.
+    fn set_minimized(&mut self, _minimized: bool) {}
     fn set_bounds(&self, bounds: Size<i32, Logical>);
     fn is_ignoring_opacity_window_rule(&self) -> bool;
 
@@ -333,7 +337,34 @@ pub trait LayoutElement {
     /// The shader that should render for this window right now: the runtime override (from the
     /// toggle/cycle-window-shader actions) if one is active, the window-rule shader otherwise.
     fn effective_shader(&self) -> Option<&crate::window::ResolvedShader> {
-        self.rules().shader.as_ref()
+        self.rules().scoped_shader.as_ref()
+    }
+
+    /// The shader to draw the element with, if any.
+    fn window_shader(&self) -> Option<&ResolvedShader> {
+        None
+    }
+
+    /// Position of the pointer relative to the element's visual geometry, if it's over the
+    /// element.
+    fn pointer_position(&self) -> Option<Point<f64, Logical>> {
+        None
+    }
+
+    /// Takes the stone to drop into the element's shader pipeline, relative to its visual
+    /// geometry.
+    fn take_pipeline_drop(&self) -> Option<Point<f64, Logical>> {
+        None
+    }
+
+    /// Title for the title bar.
+    fn title(&self) -> Option<String> {
+        None
+    }
+
+    /// Part of the title bar under the pointer.
+    fn titlebar_hover(&self) -> Option<titlebar::TitleBarPart> {
+        None
     }
 
     /// Runs periodic clean-up tasks.
@@ -3347,6 +3378,49 @@ impl<W: LayoutElement> Layout<W> {
         mon.resize_edges_under(pos_within_output)
     }
 
+    /// The window whose title bar is under the point, and the part of it.
+    pub fn titlebar_under(
+        &self,
+        output: &Output,
+        pos_within_output: Point<f64, Logical>,
+    ) -> Option<(&W, titlebar::TitleBarPart)> {
+        if self
+            .interactive_moved_window_under(output, pos_within_output)
+            .is_some()
+        {
+            return None;
+        }
+        let mon = self.monitor_for_output(output)?;
+        mon.titlebar_under(pos_within_output)
+    }
+
+    /// The floating window whose edge is under the point, for resizing it with the left button.
+    pub fn floating_edge_under(
+        &self,
+        output: &Output,
+        pos_within_output: Point<f64, Logical>,
+    ) -> Option<(&W, ResizeEdge)> {
+        if self.interactive_move.is_some() {
+            return None;
+        }
+        let mon = self.monitor_for_output(output)?;
+        mon.floating_edge_under(pos_within_output)
+    }
+
+    /// Makes a floating window fill the working area, or puts it back, like the maximize button
+    /// of its title bar.
+    pub fn toggle_window_fill(&mut self, id: &W::Id) {
+        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+            if move_.tile.window().id() == id {
+                return;
+            }
+        }
+
+        if let Some(ws) = self.workspaces_mut().find(|ws| ws.has_window(id)) {
+            ws.toggle_window_fill(id);
+        }
+    }
+
     pub fn workspace_under(
         &self,
         extended_bounds: bool,
@@ -4708,6 +4782,37 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Moves all windows on all workspaces to the floating layout, or back to tiling if none of
+    /// them are tiled.
+    pub fn toggle_all_windows_floating(&mut self) {
+        let floating = self.workspaces().any(|(_, _, ws)| ws.has_tiled_windows());
+        for ws in self.workspaces_mut() {
+            ws.set_all_windows_floating(floating);
+        }
+    }
+
+    /// Minimizes a floating window, the focused one when `window` is `None`.
+    /// Activating the window brings it back.
+    pub fn minimize_window(&mut self, window: Option<&W::Id>) {
+        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+            if window.is_none() || window == Some(move_.tile.window().id()) {
+                return;
+            }
+        }
+
+        let workspace = if let Some(window) = window {
+            self.workspaces_mut().find(|ws| ws.has_window(window))
+        } else {
+            self.active_workspace_mut()
+        };
+
+        let Some(workspace) = workspace else {
+            return;
+        };
+        workspace.minimize_window(window);
+    }
+
+
     pub fn set_window_floating(&mut self, window: Option<&W::Id>, floating: bool) {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
@@ -5775,6 +5880,8 @@ impl<W: LayoutElement> Layout<W> {
 
                 tile.stop_move_animations();
                 tile.interactive_move_offset = Point::from((0., 0.));
+                // A floating window keeps its title bar while it moves.
+                tile.is_floating = is_floating;
                 tile.window().output_enter(&output);
                 tile.window().set_preferred_scale_transform(
                     output.current_scale(),

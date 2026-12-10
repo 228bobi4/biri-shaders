@@ -14,6 +14,7 @@ use smithay::utils::Size;
 use super::renderer::NiriRenderer;
 use super::shader_element::ShaderProgram;
 use crate::render_helpers::blur::BlurProgram;
+use crate::render_helpers::window_shader::WindowShaderPrograms;
 
 pub struct Shaders {
     pub border: Option<ShaderProgram>,
@@ -33,9 +34,9 @@ pub struct Shaders {
     pub custom_global_passes: RefCell<Vec<ShaderProgram>>,
     pub custom_global_pass_buffers: RefCell<Vec<Option<ShaderProgram>>>,
     pub scoped: RefCell<HashMap<u64, Vec<ShaderProgram>>>,
-    /// 1×1 transparent-black texture used to seed a feedback shader's first-frame niri_prev /
-    /// niri_buffer (an "empty feedback buffer"), instead of ingesting the live screen.
+    /// 1×1 transparent-black texture used to seed a feedback shader's first frame.
     pub black_texture: GlesTexture,
+    pub window: RefCell<WindowShaderPrograms>
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,8 @@ pub enum ProgramType {
     GlobalPass(usize),
     GlobalPassBuffer(usize),
     Scoped(u64, usize),
+    /// Window shader, by the hash of its code.
+    Window(u64)
 }
 
 impl Shaders {
@@ -225,6 +228,7 @@ impl Shaders {
             custom_global_pass_buffers: RefCell::new(Vec::new()),
             scoped: RefCell::new(HashMap::new()),
             black_texture,
+            window: RefCell::default()
         }
     }
 
@@ -302,6 +306,7 @@ impl Shaders {
                 .get(&key)
                 .and_then(|chain| chain.get(i))
                 .cloned(),
+            ProgramType::Window(key) => self.window.borrow().get(key)
         }
     }
 }
