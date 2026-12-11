@@ -17,7 +17,7 @@ The project preserves Biri's functionality while adding support for custom GLSL 
 Make sure you have all dependencies required to build the original Niri.
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/228bobi4/biri-shaders 
 cd biri-shaders
 cargo build --release
 sudo mv ./target/release/niri /usr/bin/niri
